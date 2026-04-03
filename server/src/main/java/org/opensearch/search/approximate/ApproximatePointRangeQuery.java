@@ -22,6 +22,10 @@ import org.apache.lucene.search.ConstantScoreWeight;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.PointRangeQuery;
+import org.apache.lucene.util.bkd.BKDReader;
+import org.apache.lucene.util.bkd.BKDReader.TwoPhaseIntersectVisitor;
+import org.apache.lucene.util.bkd.BKDReader.BaseTwoPhaseIntersectVisitor;
+import org.apache.lucene.util.bkd.BKDReader.BKDPointTree;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreMode;
@@ -37,9 +41,12 @@ import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.SortOrder;
 
+
 import java.io.IOException;
 import java.util.Objects;
 import java.util.function.Function;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * An approximate-able version of {@link PointRangeQuery}. It creates an instance of {@link PointRangeQuery} but short-circuits the intersect logic
@@ -162,52 +169,100 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
             }
 
             public PointValues.IntersectVisitor getIntersectVisitor(DocIdSetBuilder result, long[] docCount) {
-                return new PointValues.IntersectVisitor() {
+                if (isTwoPhaseVisitorEnabled()) {
+//                   System.err.println("[BKD-Prefetch - APRQ] TwoPhase visitor enabled, prefetchMode=" + BaseTwoPhaseIntersectVisitor.getGlobalPrefetchMode());
+                   return new BaseTwoPhaseIntersectVisitor(BaseTwoPhaseIntersectVisitor.getGlobalPrefetchMode()) {
+                       DocIdSetBuilder.BulkAdder adder;
 
-                    DocIdSetBuilder.BulkAdder adder;
+                       @Override
+                       public void grow(int count) {
+                       adder = result.grow(count);
+                       }
 
-                    @Override
-                    public void grow(int count) {
-                        adder = result.grow(count);
-                    }
+                       @Override
+                       public void visit(int docID) {
+                       adder.add(docID);
+                       docCount[0]++;
 
-                    @Override
-                    public void visit(int docID) {
-                        // it is possible that size < 1024 and docCount < size but we will continue to count through all the 1024 docs
-                        adder.add(docID);
-                        docCount[0]++;
-                    }
+                       }
 
-                    @Override
-                    public void visit(DocIdSetIterator iterator) throws IOException {
-                        adder.add(iterator);
-                    }
+                       @Override
+                       public void visit(DocIdSetIterator iterator) throws IOException {
+                       adder.add(iterator);
+                       }
 
-                    @Override
-                    public void visit(IntsRef ref) {
-                        adder.add(ref);
-                        docCount[0] += ref.length;
-                    }
+                       @Override
+                       public void visit(IntsRef ref) {
+                       adder.add(ref);
+                       docCount[0] += ref.length;
+                       }
 
-                    @Override
-                    public void visit(int docID, byte[] packedValue) {
-                        if (matches(packedValue)) {
-                            visit(docID);
-                        }
-                    }
+                       @Override
+                       public void visit(int docID, byte[] packedValue) {
+                       if (matches(packedValue)) {
+                           visit(docID);
+                       }
+                       }
 
-                    @Override
-                    public void visit(DocIdSetIterator iterator, byte[] packedValue) throws IOException {
-                        if (matches(packedValue)) {
-                            adder.add(iterator);
-                        }
-                    }
+                       @Override
+                       public void visit(DocIdSetIterator iterator, byte[] packedValue) throws IOException {
+                       if (matches(packedValue)) {
+                           adder.add(iterator);
+                       }
+                       }
 
-                    @Override
-                    public PointValues.Relation compare(byte[] minPackedValue, byte[] maxPackedValue) {
-                        return relate(minPackedValue, maxPackedValue);
-                    }
-                };
+                       @Override
+                       public PointValues.Relation compare(byte[] minPackedValue, byte[] maxPackedValue) {
+                       return relate(minPackedValue, maxPackedValue);
+                       }
+                   };
+                }
+                 return new PointValues.IntersectVisitor() {
+
+                     DocIdSetBuilder.BulkAdder adder;
+
+                     @Override
+                     public void grow(int count) {
+                         adder = result.grow(count);
+                     }
+
+                     @Override
+                     public void visit(int docID) {
+                         // it is possible that size < 1024 and docCount < size but we will continue to count through all the 1024 docs
+                         adder.add(docID);
+                         docCount[0]++;
+                     }
+
+                     @Override
+                     public void visit(DocIdSetIterator iterator) throws IOException {
+                         adder.add(iterator);
+                     }
+
+                     @Override
+                     public void visit(IntsRef ref) {
+                         adder.add(ref);
+                         docCount[0] += ref.length;
+                     }
+
+                     @Override
+                     public void visit(int docID, byte[] packedValue) {
+                         if (matches(packedValue)) {
+                             visit(docID);
+                         }
+                     }
+
+                     @Override
+                     public void visit(DocIdSetIterator iterator, byte[] packedValue) throws IOException {
+                         if (matches(packedValue)) {
+                             adder.add(iterator);
+                         }
+                     }
+
+                     @Override
+                     public PointValues.Relation compare(byte[] minPackedValue, byte[] maxPackedValue) {
+                         return relate(minPackedValue, maxPackedValue);
+                     }
+                 };
             }
 
             // we pull this from PointRangeQuery since it is final
@@ -265,7 +320,14 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
                 // Handle leaf nodes
                 if (pointTree.moveToChild() == false) {
                     if (r == PointValues.Relation.CELL_INSIDE_QUERY) {
-                        pointTree.visitDocIDs(visitor);
+                        //  pointTree.visitDocIDs(visitor);
+                       if (visitor instanceof TwoPhaseIntersectVisitor twoPhase && pointTree instanceof BKDReader.BKDPointTree bkdTree) {
+                           //System.err.println("HERE in intersectLEFT for ApproximatePRQ");
+                           bkdTree.prefetchDocIDs(twoPhase);
+                           docCount[0] += pointTree.size();
+                       } else {
+                           pointTree.visitDocIDs(visitor);
+                       }
                     } else {
                         // CELL_CROSSES_QUERY
                         pointTree.visitDocValues(visitor);
@@ -312,7 +374,14 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
                 // Handle leaf nodes
                 if (pointTree.moveToChild() == false) {
                     if (r == PointValues.Relation.CELL_INSIDE_QUERY) {
-                        pointTree.visitDocIDs(visitor);
+//                        pointTree.visitDocIDs(visitor);
+                        if (visitor instanceof TwoPhaseIntersectVisitor twoPhase && pointTree instanceof BKDReader.BKDPointTree bkdTree) {
+                            //System.err.println("HERE in intersectRIGHT for ApproximatePRQ");
+                            bkdTree.prefetchDocIDs(twoPhase);
+                            docCount[0] += pointTree.size();
+                        } else {
+                            pointTree.visitDocIDs(visitor);
+                        }
                     } else {
                         // CELL_CROSSES_QUERY
                         pointTree.visitDocValues(visitor);
@@ -366,7 +435,20 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
 
                             @Override
                             public Scorer get(long leadCost) throws IOException {
-                                intersectLeft(values.getPointTree(), visitor, docCount);
+                                PointValues.PointTree pointTree = values.getPointTree();
+                                intersectLeft(pointTree, visitor, docCount);
+
+                                // Phase 2: visit deferred (prefetched) leaf blocks
+                                if (visitor instanceof BaseTwoPhaseIntersectVisitor twoPhase
+                                    && pointTree instanceof BKDReader.BKDPointTree bkdTree) {
+                                    // System.err.println("PREFETCHING IN APRQ" + twoPhase.deferredBlocks().size());
+                                    List<Long> fps = twoPhase.deferredBlocks();
+                                    for (int i = 0; i < fps.size(); i++) {
+                                        long fp = fps.get(i);
+                                        bkdTree.visitDocIDs(fp, visitor);
+                                        twoPhase.onProcessingDeferredBlock(fp);
+                                    }
+                                }
                                 DocIdSetIterator iterator = result.build().iterator();
                                 return new ConstantScoreScorer(score(), scoreMode, iterator);
                             }
@@ -375,7 +457,7 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
                             public long cost() {
                                 if (cost == -1) {
                                     // Computing the cost may be expensive, so only do it if necessary
-                                    cost = values.estimateDocCount(visitor);
+                                    cost = values.estimateDocCount(visitor); // check whats this is doing and verify the count.
                                     assert cost >= 0;
                                 }
                                 return cost;
@@ -394,7 +476,33 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
 
                             @Override
                             public Scorer get(long leadCost) throws IOException {
-                                intersectRight(values.getPointTree(), visitor, docCount);
+                                PointValues.PointTree pointTree = values.getPointTree();
+                                intersectRight(pointTree, visitor, docCount);
+
+                                // Phase 2: visit deferred (prefetched) leaf blocks
+                                if (visitor instanceof BaseTwoPhaseIntersectVisitor twoPhase
+                                    && pointTree instanceof BKDReader.BKDPointTree bkdTree) {
+                                    // System.err.println("PREFETCHING IN APRQ RIGHT" + twoPhase.deferredBlocks().size());
+                                    // System.err.println("[APRQ-RIGHT] docCount=" + docCount[0] + " size=" + size + " deferred=" + twoPhase.deferredBlocks().size());
+                                    List<Long> fps = twoPhase.deferredBlocks();
+                                    // int loadedBefore = bkdTree.countLoadedPages(fps);
+                                    // Collections.sort(fps);
+                                    // for (int i = 0; i < fps.size(); i++) {
+                                    // int loadedAfterSleep = bkdTree.countLoadedPages(fps);
+                                    for (int i = fps.size() - 1; i >= 0; i--) {
+                                        long fp = fps.get(i);
+                                        // System.err.println("LEAFFp: " + fp);
+                                        bkdTree.visitDocIDs(fp, visitor);
+                                        twoPhase.onProcessingDeferredBlock(fp);
+                                    }
+                                //        int loadedAfter = bkdTree.countLoadedPages(fps);
+                                // System.err.println("[APRQ-PHASE2] deferred=" + fps.size() 
+                                // + " loadedBefore=" + loadedBefore 
+                                // + " loadedAfterSleep=" + loadedAfterSleep 
+                                // + " loadedAfterRead=" + loadedAfter);
+                                } else {
+                                    // System.err.println("[APRQ-RIGHT] docCount=" + docCount[0] + " size=" + size + " deferred=0");
+                                }
                                 DocIdSetIterator iterator = result.build().iterator();
                                 return new ConstantScoreScorer(score(), scoreMode, iterator);
                             }
@@ -520,4 +628,17 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
 
         return sb.toString();
     }
+
+    private static volatile boolean twoPhaseVisitorEnabled = true;
+
+  /** Enable or disable the two-phase intersect visitor for point range queries. */
+  public static void setTwoPhaseVisitorEnabled(boolean enabled) {
+    System.err.println("[ApproximatePRQ] TwoPhaseVisitorEnabled changed from " + twoPhaseVisitorEnabled + " to " + enabled);
+    twoPhaseVisitorEnabled = enabled;
+  }
+
+  /** Returns whether the two-phase intersect visitor is enabled. */
+  public static boolean isTwoPhaseVisitorEnabled() {
+    return twoPhaseVisitorEnabled;
+  }
 }

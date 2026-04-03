@@ -742,7 +742,7 @@ public final class IndexModule {
         IndexAnalyzers indexAnalyzers = null;
         boolean success = false;
         try {
-            if (indexSettings.getValue(INDEX_QUERY_CACHE_ENABLED_SETTING)) {
+            if (false && indexSettings.getValue(INDEX_QUERY_CACHE_ENABLED_SETTING)) {
                 BiFunction<IndexSettings, IndicesQueryCache, QueryCache> queryCacheProvider = forceQueryCacheProvider.get();
                 if (queryCacheProvider == null) {
                     queryCache = new IndexQueryCache(indexSettings, indicesQueryCache);
@@ -750,6 +750,7 @@ public final class IndexModule {
                     queryCache = queryCacheProvider.apply(indexSettings, indicesQueryCache);
                 }
             } else {
+                System.err.println("QueryCache Diabled");
                 queryCache = new DisabledQueryCache(indexSettings);
             }
             if (IndexService.needsMapperService(indexSettings, indexCreationContext)) {

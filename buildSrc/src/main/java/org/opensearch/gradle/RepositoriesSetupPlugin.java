@@ -83,25 +83,26 @@ public class RepositoriesSetupPlugin implements Plugin<Project> {
             repos.mavenLocal();
         }
         repos.mavenCentral();
+        repos.mavenLocal();
 
         String luceneVersion = VersionProperties.getLucene();
         if (luceneVersion.contains("-snapshot")) {
-            // extract the revision number from the version with a regex matcher
-            Matcher matcher = LUCENE_SNAPSHOT_REGEX.matcher(luceneVersion);
-            if (matcher.find() == false) {
-                throw new GradleException("Malformed lucene snapshot version: " + luceneVersion);
-            }
-            String revision = matcher.group(1);
-            MavenArtifactRepository luceneRepo = repos.maven(repo -> {
-                repo.setName("lucene-snapshots");
-                repo.setUrl("https://ci.opensearch.org/ci/dbc/snapshots/lucene/");
-            });
-            repos.exclusiveContent(exclusiveRepo -> {
-                exclusiveRepo.filter(
-                    descriptor -> descriptor.includeVersionByRegex("org\\.apache\\.lucene", ".*", ".*-snapshot-" + revision)
-                );
-                exclusiveRepo.forRepositories(luceneRepo);
-            });
+            // // extract the revision number from the version with a regex matcher
+            // Matcher matcher = LUCENE_SNAPSHOT_REGEX.matcher(luceneVersion);
+            // if (matcher.find() == false) {
+            //     throw new GradleException("Malformed lucene snapshot version: " + luceneVersion);
+            // }
+            // String revision = matcher.group(1);
+            // MavenArtifactRepository luceneRepo = repos.maven(repo -> {
+            //     repo.setName("lucene-snapshots");
+            //     repo.setUrl("https://ci.opensearch.org/ci/dbc/snapshots/lucene/");
+            // });
+            // repos.exclusiveContent(exclusiveRepo -> {
+            //     exclusiveRepo.filter(
+            //         descriptor -> descriptor.includeVersionByRegex("org\\.apache\\.lucene", ".*", ".*-snapshot-" + revision)
+            //     );
+            //     exclusiveRepo.forRepositories(luceneRepo);
+            // });
         }
     }
 

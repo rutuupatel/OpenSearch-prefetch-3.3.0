@@ -116,7 +116,8 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
             if (pointValues == null) {
                 return null;
             }
-            return queryCancellation.isEnabled() ? new ExitablePointValues(pointValues, queryCancellation) : pointValues;
+            //return queryCancellation.isEnabled() ? new ExitablePointValues(pointValues, queryCancellation) : pointValues;
+            return pointValues;
         }
 
         @Override

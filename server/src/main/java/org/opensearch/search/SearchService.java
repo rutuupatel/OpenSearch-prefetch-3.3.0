@@ -36,9 +36,11 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.PointRangeQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.util.bkd.BKDReader;
 import org.opensearch.OpenSearchException;
 import org.opensearch.action.ActionRunnable;
 import org.opensearch.action.IndicesRequest;
@@ -110,6 +112,7 @@ import org.opensearch.search.aggregations.InternalAggregation.ReduceContext;
 import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.aggregations.SearchContextAggregations;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator.PipelineTree;
+import org.opensearch.search.approximate.ApproximatePointRangeQuery;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.collapse.CollapseContext;
 import org.opensearch.search.deciders.ConcurrentSearchRequestDecider;
@@ -256,6 +259,20 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         0,
         Property.Dynamic,
         Property.NodeScope
+    );
+
+    public static final Setting<String> LUCENE_PREFETCH_MODE_SETTING = Setting.simpleString(
+        "search.lucene_prefetch_mode",
+        "all_match",
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    public static final Setting<Boolean> TWO_PHASE_INTERSECT_VISITOR_ENABLED = Setting.boolSetting(
+        "search.two_phase_visitor.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
     );
 
     /**
@@ -540,6 +557,17 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
         allowDerivedField = CLUSTER_ALLOW_DERIVED_FIELD_SETTING.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(CLUSTER_ALLOW_DERIVED_FIELD_SETTING, this::setAllowDerivedField);
+        clusterService.getClusterSettings().addSettingsUpdateConsumer(TWO_PHASE_INTERSECT_VISITOR_ENABLED, this::setTwoPhaseVisitorEnabled);
+
+
+        clusterService.getClusterSettings().addSettingsUpdateConsumer(LUCENE_PREFETCH_MODE_SETTING, value -> {
+            BKDReader.BaseTwoPhaseIntersectVisitor.setGlobalPrefetchMode(
+                "first_match".equalsIgnoreCase(value)
+                ? BKDReader.TwoPhaseIntersectVisitor.PrefetchMode.FIRST_MATCH
+                : BKDReader.TwoPhaseIntersectVisitor.PrefetchMode.ALL_MATCH
+            );
+        });
+
 
         this.concurrentSearchDeciderFactories = concurrentSearchDeciderFactories;
 
@@ -566,6 +594,11 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                     + ")"
             );
         }
+    }
+
+    private void setTwoPhaseVisitorEnabled(boolean enabled) {
+        PointRangeQuery.setTwoPhaseVisitorEnabled(enabled);
+        ApproximatePointRangeQuery.setTwoPhaseVisitorEnabled(enabled);
     }
 
     /**
