@@ -13,12 +13,17 @@ import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.util.bkd.BKDReader;
+import org.apache.lucene.util.bkd.BKDReader.BaseTwoPhaseIntersectVisitor;
+import org.apache.lucene.util.bkd.BKDReader.TwoPhaseIntersectVisitor;
 import org.opensearch.common.CheckedRunnable;
 import org.opensearch.search.aggregations.bucket.filterrewrite.rangecollector.RangeCollector;
 import org.opensearch.search.aggregations.bucket.filterrewrite.rangecollector.SimpleRangeCollector;
 import org.opensearch.search.aggregations.bucket.filterrewrite.rangecollector.SubAggRangeCollector;
+import org.opensearch.search.approximate.ApproximatePointRangeQuery;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 
@@ -81,6 +86,17 @@ final class PointTreeTraversal {
         } catch (CollectionTerminatedException e) {
             logger.debug("Early terminate since no more range to collect");
         }
+
+        // Phase 2: visit deferred (prefetched) leaf blocks
+        if (visitor instanceof TwoPhaseIntersectVisitor twoPhase && tree instanceof BKDReader.BKDPointTree bkdTree) {
+            List<Long> fps = twoPhase.deferredBlocks();
+            for (int i = 0; i < fps.size(); i++) {
+                long fp = fps.get(i);
+                bkdTree.visitDocIDs(fp, visitor);
+                twoPhase.onProcessingDeferredBlock(fp);
+            }
+        }
+
         collector.finalizePreviousRange();
         return collector.getResult();
     }
@@ -93,7 +109,12 @@ final class PointTreeTraversal {
             case CELL_INSIDE_QUERY:
                 collector.countNode((int) pointTree.size());
                 if (collector.hasSubAgg()) {
-                    pointTree.visitDocIDs(visitor);
+                    if (visitor instanceof TwoPhaseIntersectVisitor twoPhase
+                        && pointTree instanceof BKDReader.BKDPointTree bkdTree) {
+                        bkdTree.prefetchDocIDs(twoPhase);
+                    } else {
+                        pointTree.visitDocIDs(visitor);
+                    }
                 } else {
                     collector.visitInner();
                 }
@@ -114,6 +135,72 @@ final class PointTreeTraversal {
     }
 
     private static PointValues.IntersectVisitor getIntersectVisitor(RangeCollector collector) {
+        if (ApproximatePointRangeQuery.isTwoPhaseVisitorEnabled()) {
+            return new BaseTwoPhaseIntersectVisitor(BaseTwoPhaseIntersectVisitor.getGlobalPrefetchMode()) {
+                @Override
+                public void visit(int docID) {
+                    collector.collectDocId(docID);
+                }
+
+                @Override
+                public void visit(DocIdSetIterator iterator) throws IOException {
+                    collector.collectDocIdSet(iterator);
+                }
+
+                @Override
+                public void visit(int docID, byte[] packedValue) throws IOException {
+                    visitPoints(packedValue, () -> {
+                        collector.count();
+                        if (collector.hasSubAgg()) {
+                            collector.collectDocId(docID);
+                        }
+                    });
+                }
+
+                @Override
+                public void visit(DocIdSetIterator iterator, byte[] packedValue) throws IOException {
+                    visitPoints(packedValue, () -> {
+                        for (int doc = iterator.nextDoc(); doc != NO_MORE_DOCS; doc = iterator.nextDoc()) {
+                            collector.count();
+                            if (collector.hasSubAgg()) {
+                                collector.collectDocId(doc);
+                            }
+                        }
+                    });
+                }
+
+                private void visitPoints(byte[] packedValue, CheckedRunnable<IOException> collect) throws IOException {
+                    if (!collector.withinUpperBound(packedValue)) {
+                        collector.finalizePreviousRange();
+                        if (collector.iterateRangeEnd(packedValue, true)) {
+                            throw new CollectionTerminatedException();
+                        }
+                    }
+
+                    if (collector.withinRange(packedValue)) {
+                        collect.run();
+                    }
+                }
+
+                @Override
+                public PointValues.Relation compare(byte[] minPackedValue, byte[] maxPackedValue) {
+                    if (!collector.withinUpperBound(minPackedValue)) {
+                        collector.finalizePreviousRange();
+                        if (collector.iterateRangeEnd(minPackedValue, false)) {
+                            throw new CollectionTerminatedException();
+                        }
+                    }
+                    if (!collector.withinLowerBound(maxPackedValue)) {
+                        return PointValues.Relation.CELL_OUTSIDE_QUERY;
+                    }
+                    if (collector.withinRange(minPackedValue) && collector.withinRange(maxPackedValue)) {
+                        return PointValues.Relation.CELL_INSIDE_QUERY;
+                    }
+                    return PointValues.Relation.CELL_CROSSES_QUERY;
+                }
+            };
+        }
+
         return new PointValues.IntersectVisitor() {
             @Override
             public void visit(int docID) {
